@@ -800,7 +800,13 @@ function buildRelations<M extends Model>(
     const targetPk = Model.pk(targetConstr) as string;
     const targetPkDbName = Model.columnName(targetConstr, targetPk as any);
     assertValidIdentifier(targetPkDbName, "column");
-    const onDelete = meta.cascade?.delete ? "cascade" : "no action";
+    // The FK lives on the owner row. The framework's `Cascade`/
+    // metadata governs deleting the related rows itself
+    // (`oneToOneOnDelete / `cascadeDelete`). A DB-level `ON DELETE
+    // CASCADE` here would instead delete the OWNER when its target is
+    // removed, wiping the row being updated. `SET NULL` keeps the owner
+    // alive and clears the dangling link (matching the nullable FK).
+    const onDelete = meta.cascade?.delete ? "set null" : "no action";
     const onUpdate = meta.cascade?.update ? "cascade" : "no action";
 
     switch (meta.key) {
