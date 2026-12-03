@@ -112,7 +112,7 @@
     "@decaf-ts/transactional-decorators": "^0.15.0",
     "better-sqlite3": "^13.0.0",
     "drizzle-orm": "^0.45.2",
-    "mysql2": "^3.24.4",
+    "mysql2": "^3.25.0",
     "re2-wasm": "^1.0.2"
   },
   "overrides": {
