@@ -362,6 +362,34 @@ function maxLength<M extends Model>(
 }
 
 /**
+ * @description Resolves the bounded length a string foreign-key column must use
+ * @summary A relation column stores the referenced primary key, so its SQL type
+ * must mirror the referenced column type *and length*. MySQL rejects a foreign
+ * key whose column is unbounded `TEXT` while the referenced key is
+ * `VARCHAR(255)`, so a string key without an explicit `@maxlength` falls back to
+ * {@link DrizzleKeys.DEFAULT_STRING_LENGTH} (the same default the key column
+ * itself receives).
+ * @template M The model type
+ * @param {Constructor<M>} target The referenced model
+ * @return {number | undefined} The mirrored length for a string key, or
+ * `undefined` when the referenced key is not a string (or cannot be resolved)
+ */
+function foreignKeyMaxLength<M extends Model>(
+  target: Constructor<M>
+): number | undefined {
+  let targetPk: string;
+  try {
+    targetPk = Model.pk(target) as string;
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  } catch (e: unknown) {
+    return undefined;
+  }
+  if (!targetPk) return undefined;
+  if (propertyType(target, targetPk) !== "string") return undefined;
+  return maxLength(target, targetPk) ?? DrizzleKeys.DEFAULT_STRING_LENGTH;
+}
+
+/**
  * @description Checks whether a property carries a unique constraint
  * @summary Accepts both the `@unique()` metadata marker and the
  * `uniqueOnCreateUpdate` operation handler that decaf registers per property.
@@ -800,13 +828,12 @@ function buildRelations<M extends Model>(
     const targetPk = Model.pk(targetConstr) as string;
     const targetPkDbName = Model.columnName(targetConstr, targetPk as any);
     assertValidIdentifier(targetPkDbName, "column");
-    // The FK lives on the owner row. The framework's `Cascade`/
-    // metadata governs deleting the related rows itself
-    // (`oneToOneOnDelete / `cascadeDelete`). A DB-level `ON DELETE
-    // CASCADE` here would instead delete the OWNER when its target is
-    // removed, wiping the row being updated. `SET NULL` keeps the owner
-    // alive and clears the dangling link (matching the nullable FK).
-    const onDelete = meta.cascade?.delete ? "set null" : "no action";
+    // The FK lives on the owner row. The framework's `Cascade` metadata governs
+    // deleting the related rows itself (`oneToOneOnDelete / `cascadeDelete`),
+    // so the DB-level action is only a safety net. For a nullable FK `SET NULL`
+    // keeps the owner alive and clears the dangling link. A `@required()` FK is
+    // `NOT NULL`, where `SET NULL` is invalid DDL (MySQL errno 1830), so it
+    // cascades: the owner cannot exist without the referenced row.
     const onUpdate = meta.cascade?.update ? "cascade" : "no action";
 
     switch (meta.key) {
@@ -814,9 +841,10 @@ function buildRelations<M extends Model>(
       case PersistenceKeys.MANY_TO_ONE: {
         if (!columns[prop]) {
           // The FK column is not part of the model properties; generate one.
-          // Mirror the target primary-key type so the FK column matches the
-          // referenced column on MySQL.
+          // Mirror the target primary-key type (and bounded length) so the FK
+          // column matches the referenced column on MySQL.
           const fkType = propertyType(targetConstr, targetPk);
+          const fkMax = foreignKeyMaxLength(targetConstr);
           columns[prop] = {
             prop,
             dbName: prop,
@@ -826,6 +854,7 @@ function buildRelations<M extends Model>(
               generated: false,
               required: false,
               unique: false,
+              maxLength: fkMax,
             }),
             primaryKey: false,
             generated: false,
@@ -834,9 +863,15 @@ function buildRelations<M extends Model>(
             indexed: false,
             version: false,
             timestamp: false,
+            maxLength: fkMax,
             relation: { key: meta.key, target: targetConstr },
           };
         }
+        const onDelete = meta.cascade?.delete
+          ? columns[prop].required
+            ? "cascade"
+            : "set null"
+          : "no action";
         foreignKeys.push({
           prop,
           dbName: columns[prop].dbName,
@@ -930,7 +965,16 @@ export function translateModel<M extends Model>(
     const unique = isUnique(model, prop) || primaryKey;
     const version = isVersion(model, prop);
     const timestamp = isTimestamp(model, prop);
-    const max = maxLength(model, prop);
+    let max = maxLength(model, prop);
+    // The FK-owning relation column stores the referenced primary key, so a
+    // string FK must mirror the key's bounded length instead of defaulting to an
+    // unbounded `TEXT` (which MySQL rejects against a `VARCHAR` key).
+    if (
+      relation &&
+      (relation.key === PersistenceKeys.MANY_TO_ONE ||
+        relation.key === PersistenceKeys.ONE_TO_ONE)
+    )
+      max = foreignKeyMaxLength(relation.target) ?? max;
     columns[prop] = {
       prop,
       dbName,

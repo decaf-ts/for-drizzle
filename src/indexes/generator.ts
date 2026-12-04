@@ -125,18 +125,22 @@ function mysqlType(
  */
 export function createTableSQL(schema: DrizzleSchema): string {
   const { dialect } = schema;
-  const indexedColumns = new Set<string>();
+  const boundedColumns = new Set<string>();
   for (const index of schema.indexDefinitions || []) {
     const physical = index.dbColumns?.length
       ? index.dbColumns
       : index.columns.map((c) => schema.columns[c]?.dbName ?? c);
-    physical.forEach((c) => indexedColumns.add(c));
+    physical.forEach((c) => boundedColumns.add(c));
   }
+  // A foreign-key column stores the referenced primary key, so it participates
+  // in a key on MySQL/PostgreSQL and must stay bounded: an unbounded `TEXT` FK
+  // against a `VARCHAR(255)` referenced key is rejected by MySQL. Marking it
+  // bounded keeps the emitted type in lockstep with the referenced column.
+  for (const fk of schema.foreignKeys || []) boundedColumns.add(fk.dbName);
   const columns = Object.values(schema.columns).map((def: any) => {
     const name = quoteIdentifier(dialect, def.dbName);
-    const bounded =
-      !!def.primaryKey || !!def.unique || !!def.indexed ||
-      indexedColumns.has(def.dbName);
+    const bounded = !!def.primaryKey || !!def.unique || !!def.indexed ||
+      boundedColumns.has(def.dbName);
     const type =
       dialect === "mysql"
         ? mysqlType(def.type, def.maxLength, bounded)
