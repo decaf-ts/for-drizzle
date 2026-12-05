@@ -7,6 +7,7 @@ import {
   Operations,
 } from "@decaf-ts/db-decorators";
 import {
+  getAndConstructJunctionTable,
   INDEX_SELF,
   IndexMetadata,
   PersistenceKeys,
@@ -18,7 +19,6 @@ import {
   foreignKey as sqliteForeignKey,
   index as sqliteIndex,
   integer as sqliteInteger,
-  primaryKey as sqlitePrimaryKey,
   sqliteTable,
   text as sqliteText,
   uniqueIndex as sqliteUniqueIndex,
@@ -32,7 +32,6 @@ import {
   int as mysqlInt,
   json as mysqlJson,
   mysqlTable,
-  primaryKey as mysqlPrimaryKey,
   text as mysqlText,
   uniqueIndex as mysqlUniqueIndex,
   varchar as mysqlVarchar,
@@ -45,7 +44,6 @@ import {
   integer as pgInteger,
   jsonb as pgJsonb,
   pgTable,
-  primaryKey as pgPrimaryKey,
   text as pgText,
   timestamp as pgTimestamp,
   uniqueIndex as pgUniqueIndex,
@@ -143,7 +141,47 @@ export interface DrizzleSchema<M extends Model = Model> {
     onDelete: string;
     onUpdate: string;
   }[];
-  joinTables: Record<string, any>;
+  /** relation property -> core-derived junction-table descriptor */
+  joinTables: Record<string, DrizzleJoinTableDefinition>;
+}
+
+/**
+ * @description Describes a many-to-many junction table
+ * @summary Derived from core's {@link getAndConstructJunctionTable} so the
+ * physical table, foreign-key columns and primary key match exactly what core
+ * inserts and queries at runtime. The adapter no longer invents its own
+ * `${table}_${prop}_join` name or `source_id`/`target_id` columns, which never
+ * matched the core-owned junction model.
+ * @interface DrizzleJoinTableDefinition
+ * @memberOf module:for-drizzle
+ */
+export interface DrizzleJoinTableDefinition {
+  /** relation property on the owner model */
+  prop: string;
+  /** physical junction table name (core-derived) */
+  name: string;
+  /** primary-key column of the junction model */
+  id: string;
+  /** core foreign-key column for the owner (source) model */
+  fkA: string;
+  /** core foreign-key column for the related (target) model */
+  fkB: string;
+  /** physical table name of the owner model */
+  sourceTableName: string;
+  /** physical column name of the owner primary key */
+  sourcePkDbName: string;
+  /** normalised type of the owner primary key */
+  sourcePkType: DrizzleColumnType;
+  /** bounded length of the owner primary key (string keys only) */
+  sourcePkMaxLength?: number;
+  /** physical table name of the related model */
+  targetTableName: string;
+  /** physical column name of the related primary key */
+  targetPkDbName: string;
+  /** normalised type of the related primary key */
+  targetPkType: DrizzleColumnType;
+  /** bounded length of the related primary key (string keys only) */
+  targetPkMaxLength?: number;
 }
 
 /**
@@ -782,7 +820,10 @@ function buildIndexes<M extends Model>(
  * @description Resolves the relation constraints of a model
  * @summary For `@oneToOne`/`@manyToOne` relations, emits (or reuses) the foreign-key
  * column and records the constraint descriptor; for `@manyToMany` relations,
- * records the join-table descriptor; `@oneToMany` is inverse-only and yields nothing.
+ * records the junction descriptor derived from core's
+ * `getAndConstructJunctionTable` (table name, `id` primary key and the two
+ * `${table}_fk` columns) rather than inventing an adapter-local join table;
+ * `@oneToMany` is inverse-only and yields nothing.
  * @template M The model type
  * @param {Constructor<M>} model The decaf model
  * @param {DrizzleDialect} dialect The target dialect
@@ -885,15 +926,55 @@ function buildRelations<M extends Model>(
         break;
       }
       case PersistenceKeys.MANY_TO_MANY: {
-        const joinName = `${tableName}${DrizzleSeparator}${prop}${DrizzleSeparator}join`;
-        assertValidIdentifier(joinName, "join table");
+        // Core owns the junction contract: `getAndConstructJunctionTable`
+        // derives the table name and the two foreign-key columns, and core then
+        // inserts through a repository for that generated model. Mirror the
+        // exact table/column names here and type the keys from the referenced
+        // primary keys. The previous `${table}_${prop}_join` name with
+        // `source_id`/`target_id` columns never matched the table core writes
+        // to, so creates failed with "no such table".
+        // Pass `undefined` for the related model so core resolves its table name
+        // from `metadata.class`. Handing it the decorated constructor would take
+        // core's class-name branch (`modelB.name`), which is the model class name
+        // (e.g. `MtTag`), not the table name core uses at runtime (`pc_tag`).
+        const { JunctionModel, fkA, fkB } = getAndConstructJunctionTable(
+          model as any,
+          undefined,
+          meta
+        );
+        const junctionName = Model.tableName(
+          JunctionModel as unknown as Constructor
+        ).replace(/^\?\?/, `${DrizzleFlavour}${DrizzleSeparator}`);
+        assertValidIdentifier(junctionName, "join table");
+        const sourcePk = Model.pk(model) as string;
+        const sourcePkColumn = columns[sourcePk];
+        const sourcePkType =
+          sourcePkColumn?.type ?? propertyType(model, sourcePk);
+        const targetPkType = propertyType(targetConstr, targetPk);
         joinTables[prop] = {
-          name: joinName,
+          prop,
+          name: junctionName,
+          id: Model.pk(JunctionModel as unknown as Constructor) as string,
+          fkA,
+          fkB,
           sourceTableName: tableName,
-          sourcePkDbName: columns[Model.pk(model) as string]?.dbName ?? "id",
+          sourcePkDbName:
+            sourcePkColumn?.dbName ?? Model.columnName(model, sourcePk as any),
+          sourcePkType,
+          sourcePkMaxLength:
+            sourcePkType === "string"
+              ? sourcePkColumn?.maxLength ??
+                maxLength(model, sourcePk) ??
+                DrizzleKeys.DEFAULT_STRING_LENGTH
+              : undefined,
           targetTableName,
           targetPkDbName,
-        };
+          targetPkType,
+          targetPkMaxLength:
+            targetPkType === "string"
+              ? foreignKeyMaxLength(targetConstr)
+              : undefined,
+        } satisfies DrizzleJoinTableDefinition;
         break;
       }
       case PersistenceKeys.ONE_TO_MANY:
@@ -911,8 +992,11 @@ function buildRelations<M extends Model>(
  * @description Translates decaf model decoration metadata into a Drizzle table
  * @summary Reads table/column/identity/unique/version/index/relation metadata
  * from a decaf model and produces the equivalent dialect-specific Drizzle table
- * definition. The generated schema is cached per model and dialect so Drizzle table
- * identity remains stable across calls.
+ * definition. A `@manyToMany` property is materialised as a JSON (`object`)
+ * column so the core-normalised id array round-trips on read, while its physical
+ * junction table is described from core's `getAndConstructJunctionTable`. The
+ * generated schema is cached per model and dialect so Drizzle table identity
+ * remains stable across calls.
  * @template M The model type
  * @param {Constructor<M>} model The decaf model constructor
  * @param {DrizzleDialect} dialect The target SQL dialect
@@ -953,7 +1037,14 @@ export function translateModel<M extends Model>(
     if (relation?.key === PersistenceKeys.ONE_TO_MANY) continue;
     const dbName = Model.columnName(model, prop as any);
     assertValidIdentifier(dbName, "column");
-    const type = propertyType(model, prop);
+    let type = propertyType(model, prop);
+    // A `@manyToMany` property is not a foreign key on the owner row: core links
+    // it through the core-derived junction table and normalises the value to an
+    // array of related primary keys before the adapter insert. Persist that id
+    // list as a JSON column so `read` rebuilds it and `manyToManyOnUpdate` can
+    // diff/remove stale links. Using the referenced-PK scalar type here binds the
+    // whole array against a single placeholder, which fails the driver.
+    if (relation?.key === PersistenceKeys.MANY_TO_MANY) type = "object";
     const primaryKey = prop === pk;
     const indexed = indexedProps.has(prop);
     const generated = isGenerated(model, prop);
@@ -1098,67 +1189,11 @@ export function translateModel<M extends Model>(
     generatedPk: columns[pk]?.generated ?? false,
     indexDefinitions: indexDefs,
     foreignKeys,
-    joinTables: Object.fromEntries(
-      Object.entries(joinTables).map(([prop, def]) => [
-        prop,
-        buildJoinTable(dialect, def as any),
-      ])
-    ),
+    joinTables,
   };
 
   dialects.set(dialect, schema);
   return schema;
-}
-
-/**
- * @description Builds a Drizzle join table for a many-to-many relation
- * @summary Creates the `(source_id, target_id)` table with a composite primary
- * key and foreign keys to both parent tables, using the dialect-specific builders.
- * @param {DrizzleDialect} dialect The target dialect
- * @param {object} def The join-table descriptor
- * @return {any} The Drizzle join table
- */
-function buildJoinTable(
-  dialect: DrizzleDialect,
-  def: {
-    name: string;
-    sourceTableName: string;
-    sourcePkDbName: string;
-    targetTableName: string;
-    targetPkDbName: string;
-  }
-): any {
-  const columnBuilder: any =
-    dialect === "sqlite" ? sqliteInteger : dialect === "mysql" ? mysqlInt : pgInteger;
-  const tableFn: any =
-    dialect === "sqlite" ? sqliteTable : dialect === "mysql" ? mysqlTable : pgTable;
-  const pkFn: any =
-    dialect === "sqlite"
-      ? sqlitePrimaryKey
-      : dialect === "mysql"
-        ? mysqlPrimaryKey
-        : pgPrimaryKey;
-  const fkFn: any =
-    dialect === "sqlite"
-      ? sqliteForeignKey
-      : dialect === "mysql"
-        ? mysqlForeignKey
-        : pgForeignKey;
-  const table = tableFn(def.name, {
-    sourceId: columnBuilder("source_id").notNull(),
-    targetId: columnBuilder("target_id").notNull(),
-  }, (self: any) => [
-    pkFn({ columns: [self.sourceId, self.targetId] }),
-    fkFn({
-      columns: [self.sourceId],
-      foreignColumns: [self.sourcePkDbName],
-    }),
-    fkFn({
-      columns: [self.targetId],
-      foreignColumns: [self.targetPkDbName],
-    }),
-  ]);
-  return table;
 }
 
 /**

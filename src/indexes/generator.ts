@@ -1,9 +1,10 @@
 import { Model } from "@decaf-ts/decorator-validation";
 import { Constructor } from "@decaf-ts/decoration";
-import { getTableName } from "drizzle-orm";
 import {
   DrizzleSchema,
+  DrizzleColumnDefinition,
   DrizzleColumnType,
+  DrizzleJoinTableDefinition,
   translateModel,
 } from "../schema/translation";
 import { DrizzleDialect } from "../types";
@@ -241,40 +242,80 @@ export function generateDDL<M extends Model>(
   const schema = translateModel(model, dialect);
   const statements = [createTableSQL(schema), ...createIndexSQL(schema)];
   for (const join of Object.values(schema.joinTables)) {
-    statements.push(
-      createJoinTableSQL(dialect, { name: getTableName(join) } as any)
-    );
+    statements.push(createJoinTableSQL(dialect, join));
   }
   return statements;
 }
 
 /**
  * @description Builds the `CREATE TABLE` statement for a many-to-many join table
- * @summary Emits a `CREATE TABLE IF NOT EXISTS` for the `(source_id, target_id)`
- * pair with a composite primary key. The foreign keys to the parent tables are
- * created by the Drizzle table builders (`{@link buildJoinTable}`), not by this
- * raw DDL.
+ * @summary Emits the physical table core actually writes to: core's own junction
+ * model carries a generated numeric `id` primary key plus the two foreign-key
+ * columns (`${ownerTable}_fk`, `${relatedTable}_fk`). The table and column names
+ * are derived during {@link translateModel} from core's
+ * `getAndConstructJunctionTable`, and the key column types and lengths mirror the
+ * owner and related primary keys so the junction rows bind correctly on every
+ * dialect. This replaces the old adapter-invented `(source_id, target_id)`
+ * composite-primary-key table, which core never wrote to.
  * @param {DrizzleDialect} dialect The target dialect
- * @param {object} join The join-table descriptor
+ * @param {DrizzleJoinTableDefinition} join The core-derived join-table descriptor
  * @return {string} The DDL statement
  */
 function createJoinTableSQL(
   dialect: DrizzleDialect,
-  join: {
-    name: string;
-    sourceTableName: string;
-    targetTableName: string;
-  }
+  join: DrizzleJoinTableDefinition
 ): string {
-  void join.sourceTableName;
-  void join.targetTableName;
-  const name = quoteIdentifier(dialect, join.name);
-  return (
-    `CREATE TABLE IF NOT EXISTS ${name} (` +
-    `${quoteIdentifier(dialect, "source_id")} INTEGER NOT NULL, ` +
-    `${quoteIdentifier(dialect, "target_id")} INTEGER NOT NULL, ` +
-    `PRIMARY KEY (${quoteIdentifier(dialect, "source_id")}, ` +
-    `${quoteIdentifier(dialect, "target_id")}))` +
-    (dialect === "mysql" ? " ENGINE=InnoDB" : "")
-  );
+  const column = (
+    name: string,
+    type: DrizzleColumnType,
+    options: {
+      primaryKey?: boolean;
+      generated?: boolean;
+      required?: boolean;
+      maxLength?: number;
+    } = {}
+  ): DrizzleColumnDefinition => ({
+    prop: name,
+    dbName: name,
+    type,
+    builder: undefined,
+    primaryKey: options.primaryKey ?? false,
+    generated: options.generated ?? false,
+    required: options.required ?? false,
+    unique: false,
+    indexed: false,
+    version: false,
+    timestamp: false,
+    maxLength: options.maxLength,
+  });
+
+  const schema: DrizzleSchema = {
+    dialect,
+    model: undefined as any,
+    tableName: join.name,
+    table: undefined,
+    columns: {
+      [join.id]: column(join.id, "number", {
+        primaryKey: true,
+        generated: true,
+      }),
+      [join.fkA]: column(join.fkA, join.sourcePkType, {
+        required: true,
+        maxLength: join.sourcePkMaxLength,
+      }),
+      [join.fkB]: column(join.fkB, join.targetPkType, {
+        required: true,
+        maxLength: join.targetPkMaxLength,
+      }),
+    },
+    columnNames: {},
+    propertyNames: {},
+    pk: join.id,
+    pkDbName: join.id,
+    generatedPk: true,
+    indexDefinitions: [],
+    foreignKeys: [],
+    joinTables: {},
+  };
+  return createTableSQL(schema);
 }

@@ -264,7 +264,7 @@ class User extends BaseModel {
 What the adapter does with them (see the full mapping table in the [Description](#description)):
 
 - `@oneToOne` / `@manyToOne`: the relation property becomes the foreign-key column; if the property is not also a `@column`, an FK column is generated, wired to the target table's primary key, and honoured by `adapter.index()` DDL. `Cascade` options map to `ON DELETE`/`ON UPDATE` actions.
-- `@manyToMany`: a join table (`<table>_<prop>_join`) with a composite primary key over `source_id`/`target_id` and foreign keys to both sides.
+- `@manyToMany`: core's junction contract — a junction table named `<ownerTable>_<relatedTable>` with a generated numeric `id` primary key and `${ownerTable}_fk`/`${relatedTable}_fk` foreign keys to both sides. The owner row stores the related primary-key id list in a JSON (`object`) column, which core normalises and diffs on update.
 - `@oneToMany`: the inverse side; the foreign key lives on the owning `@manyToOne` side and no extra column is emitted.
 
 #### 10) Observe changes

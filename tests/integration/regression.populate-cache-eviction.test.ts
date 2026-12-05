@@ -6,6 +6,7 @@ import {
   cacheModelForPopulate,
   cascadeDelete,
   evictModelForPopulate,
+  getAndConstructJunctionTable,
   getPopulateKey,
   manyToMany,
   manyToOne,
@@ -97,7 +98,11 @@ class MtParent extends BaseModel {
 
   @manyToMany(
     () => MtTag,
-    { update: Cascade.CASCADE, delete: Cascade.CASCADE },
+    // `update: CASCADE` is required for core to run `manyToManyOnUpdate` (the
+    // add/unlink sync). `delete: NONE` keeps the related tag rows alive when the
+    // owner is deleted so the junction-row teardown can be asserted without the
+    // cascade also removing the tags.
+    { update: Cascade.CASCADE, delete: Cascade.NONE },
     true
   )
   tags?: MtTag[];
@@ -393,24 +398,78 @@ function regressionSuite(
     );
 
     it(
-      "manyToMany: KNOWN ADAPTER DEFECT - decaf links via junction `pc_tag_parent_pc_tag` but for-drizzle only emits a `pc_tag_parent_tags_join` DDL entry, so the junction insert targets a table the adapter never creates",
+      "manyToMany: create/update/delete persist real rows in the core-derived junction table",
       async () => {
-        // Repro: a parent create with @manyToMany children goes through
-        // core `linkManyToManyValues` ->
-        // `getOrCreateJunctionModel` (table `pc_tag_parent_pc_tag`), while
-        // for-drizzle translateModel() only records its own join-table name, while
-        // `pc_parent_tags_join` in its joinTables map and never creates the
-        // core-named table. The insert therefore hits a missing/incompatible
-        // table. This is an adapter defect, not a core regression: the same
-        // flow passes for for-typeorm and the RAM-backed for-http/for-nest.
-        let error: any;
-        try {
-          await mtParents.create(parentWithTags(11, [tag(201), tag(202)]));
-        } catch (e) {
-          error = e;
-        }
-        expect(error).toBeDefined();
-        expect(`${error}`).toMatch(/pc_tag_parent_pc_tag/);
+        // Core links many-to-many relations through `getOrCreateJunctionModel`,
+        // whose physical table/columns come from `getAndConstructJunctionTable`.
+        // The adapter must create and mutate that exact table, so we read the
+        // junction rows back through a repository for the core-derived model.
+        const { JunctionModel, fkA, fkB } = getAndConstructJunctionTable(
+          new MtParent(),
+          new MtTag()
+        );
+        const junctionPk = Model.pk(
+          JunctionModel as unknown as Model
+        ) as string;
+        const junctionRepo: any = Repository.forModel(
+          JunctionModel as any,
+          handle.adapter.alias
+        );
+        const rowsFor = async (parentId: number): Promise<any[]> =>
+          (await junctionRepo
+            .select()
+            .where(junctionRepo.attr(fkA).eq(parentId))
+            .execute()) as any[];
+
+        const tagRepo = drizzleRepository(handle.adapter, MtTag);
+        for (const id of [201, 202, 203, 204])
+          await tagRepo.create(tag(id));
+
+        // CREATE: link two tags and assert the physical junction rows exist.
+        await mtParents.create(parentWithTags(11, [tag(201), tag(202)]));
+
+        let rows = await rowsFor(11);
+        expect(rows).toHaveLength(2);
+        expect(rows.every((row) => Number(row[fkA]) === 11)).toBe(true);
+        expect(rows.every((row) => row[junctionPk] != null)).toBe(true);
+        expect(new Set(rows.map((row) => Number(row[fkB])))).toEqual(
+          new Set([201, 202])
+        );
+
+        // READ: the owner's many-to-many id list round-trips directly through
+        // the repository (AC3). The relation is declared `populate: true`, so
+        // core expands the stored id list into model instances; their ids must
+        // be exactly the linked ids, in order.
+        let readBack = await mtParents.read(11);
+        expect((readBack.tags ?? []).map((t: any) => Number(t.id))).toEqual([
+          201, 202,
+        ]);
+
+        // UPDATE: relink to a different tag set. The removed rows must be gone
+        // and the new links present.
+        await mtParents.update(parentWithTags(11, [tag(203), tag(204)]));
+
+        rows = await rowsFor(11);
+        expect(rows).toHaveLength(2);
+        expect(rows.every((row) => Number(row[fkA]) === 11)).toBe(true);
+        expect(new Set(rows.map((row) => Number(row[fkB])))).toEqual(
+          new Set([203, 204])
+        );
+
+        // READ: the relinked id list round-trips through the repository too.
+        readBack = await mtParents.read(11);
+        expect((readBack.tags ?? []).map((t: any) => Number(t.id))).toEqual([
+          203, 204,
+        ]);
+
+        // DELETE: unlink the owner. Every junction row for it is removed while
+        // the related tag rows survive (`delete: Cascade.NONE`).
+        await mtParents.delete(11);
+
+        rows = await rowsFor(11);
+        expect(rows).toHaveLength(0);
+        await expect(tagRepo.read(203)).resolves.toBeDefined();
+        await expect(tagRepo.read(204)).resolves.toBeDefined();
       },
       timeout
     );
