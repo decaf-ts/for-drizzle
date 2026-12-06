@@ -90,7 +90,7 @@
   },
   "homepage": "https://github.com/decaf-ts/for-drizzle#readme",
   "devDependencies": {
-    "@decaf-ts/cli": "^0.14.0",
+    "@decaf-ts/cli": "^0.14.1",
     "@decaf-ts/utils": "^2.3.0",
     "@types/better-sqlite3": "latest",
     "@types/jest": "^30.0.0",
@@ -98,18 +98,18 @@
     "eslint": "^9.39.4",
     "jsdoc-mermaid": "^1.0.0",
     "pg": "^8.23.0",
-    "@decaf-ts/for-testing": "^1.3.7",
+    "@decaf-ts/for-testing": "^1.4.0",
     "typescript": "^6.0.3",
     "drizzle-orm": "^0.45.4"
   },
   "dependencies": {
     "@decaf-ts/core": "^1.0.0",
-    "@decaf-ts/db-decorators": "^0.21.0",
-    "@decaf-ts/decoration": "^0.20.2",
-    "@decaf-ts/decorator-validation": "^1.26.0",
-    "@decaf-ts/injectable-decorators": "^1.22.0",
-    "@decaf-ts/logging": "^0.30.3",
-    "@decaf-ts/transactional-decorators": "^0.15.0",
+    "@decaf-ts/db-decorators": "^1.0.0",
+    "@decaf-ts/decoration": "^1.0.0",
+    "@decaf-ts/decorator-validation": "^1.26.1",
+    "@decaf-ts/injectable-decorators": "^1.23.0",
+    "@decaf-ts/logging": "^1.0.0",
+    "@decaf-ts/transactional-decorators": "^1.0.0",
     "better-sqlite3": "^13.0.0",
     "drizzle-orm": "^0.45.2",
     "mysql2": "^3.25.0",
@@ -133,7 +133,17 @@
       ".": "^8.0.0",
       "glob": "^14.0.4",
       "minimatch": "^11.0.10"
-    }
+    },
+    "@decaf-ts/core": "$@decaf-ts/core",
+    "@decaf-ts/db-decorators": "$@decaf-ts/db-decorators",
+    "@decaf-ts/decoration": "$@decaf-ts/decoration",
+    "@decaf-ts/decorator-validation": "$@decaf-ts/decorator-validation",
+    "@decaf-ts/injectable-decorators": "$@decaf-ts/injectable-decorators",
+    "@decaf-ts/logging": "$@decaf-ts/logging",
+    "@decaf-ts/transactional-decorators": "$@decaf-ts/transactional-decorators",
+    "@decaf-ts/cli": "$@decaf-ts/cli",
+    "@decaf-ts/utils": "$@decaf-ts/utils",
+    "@decaf-ts/for-testing": "$@decaf-ts/for-testing"
   },
   "peerDependencies": {
     "drizzle-orm": "^0.45.4"
