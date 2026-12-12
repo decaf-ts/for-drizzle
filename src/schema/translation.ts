@@ -26,6 +26,7 @@ import {
 import {
   bigint as mysqlBigint,
   boolean as mysqlBoolean,
+  date as mysqlDate,
   datetime as mysqlDatetime,
   foreignKey as mysqlForeignKey,
   index as mysqlIndex,
@@ -39,6 +40,7 @@ import {
 import {
   bigint as pgBigint,
   boolean as pgBoolean,
+  date as pgDate,
   foreignKey as pgForeignKey,
   index as pgIndex,
   integer as pgInteger,
@@ -54,6 +56,7 @@ import {
   DrizzleKeys,
   DrizzleSeparator,
 } from "../constants";
+import type { DrizzleDateKind } from "../constants";
 import { DrizzleDialect } from "../types";
 
 /**
@@ -67,7 +70,10 @@ export type DrizzleColumnType =
   | "number"
   | "bigint"
   | "boolean"
+  /** A full instant stored as a timestamp column */
   | "date"
+  /** A calendar date only (`yyyy-MM-dd`), with no time component */
+  | "dateonly"
   | "object";
 
 /**
@@ -249,6 +255,117 @@ export function resolveColumnType(type: any): DrizzleColumnType {
     default:
       return "object";
   }
+}
+
+/**
+ * @description Formats a Date as a local `yyyy-MM-dd` calendar date
+ * @summary Uses the Date's local components so the calendar date is preserved
+ * regardless of the process timezone. This is the value stored for a date-only
+ * column on every dialect (PostgreSQL/MySQL `DATE`, SQLite `TEXT`).
+ * @param {Date} value The date to format
+ * @return {string} The local calendar date as `yyyy-MM-dd`
+ * @function formatDateOnly
+ * @memberOf module:for-drizzle
+ */
+export function formatDateOnly(value: Date): string {
+  const year = value.getFullYear();
+  const month = String(value.getMonth() + 1).padStart(2, "0");
+  const day = String(value.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * @description Parses a stored `yyyy-MM-dd` value into a local Date
+ * @summary Builds the Date from local components (`new Date(y, m-1, d)`) instead
+ * of `new Date(string)`, which the runtime interprets as UTC and would shift the
+ * calendar date for negative UTC offsets. A non-date-only string falls back to the
+ * runtime parser so an unexpected driver value is still surfaced as a Date.
+ * @param {string} value The stored date-only string
+ * @return {Date} A Date at local midnight of the stored calendar date
+ * @function parseDateOnly
+ * @memberOf module:for-drizzle
+ */
+export function parseDateOnly(value: string): Date {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (!match) return new Date(value);
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+}
+
+/**
+ * @description Reads the SQL date kind recorded for an `@date` property
+ * @summary `sqlSafeDateDec` records `"timestamp"` or `"date"` when the model is
+ * decorated; this reads that metadata so {@link translateModel} does not have to
+ * infer the column type from the JS design type alone.
+ * @template M The model type
+ * @param {Constructor<M>} model The decaf model
+ * @param {string} prop The property name
+ * @return {DrizzleDateKind | undefined} The recorded kind, or `undefined` when
+ * the property was not decorated with the Drizzle `@date` override
+ * @function recordedDateKind
+ * @memberOf module:for-drizzle
+ */
+function recordedDateKind<M extends Model>(
+  model: Constructor<M>,
+  prop: string
+): DrizzleDateKind | undefined {
+  const kind = metaFor(model, DrizzleKeys.DATE_KIND, prop);
+  return kind === "date" || kind === "timestamp" ? kind : undefined;
+}
+
+/**
+ * @description Resolves an explicit `@type(...)` accepted type for a property
+ * @summary Reads the raw `validation.<prop>.type` metadata (not `validationFor`,
+ * which injects a synthetic type entry for every decorated property) so only a
+ * user-declared `@type(...)` is treated as an override of the format-driven date
+ * mapping.
+ * @template M The model type
+ * @param {Constructor<M>} model The decaf model
+ * @param {string} prop The property name
+ * @return {DrizzleColumnType | undefined} The normalised explicit type, or
+ * `undefined` when the user did not declare `@type(...)`
+ * @function explicitColumnType
+ * @memberOf module:for-drizzle
+ */
+function explicitColumnType<M extends Model>(
+  model: Constructor<M>,
+  prop: string
+): DrizzleColumnType | undefined {
+  let meta: any;
+  try {
+    meta = Metadata.get(
+      model,
+      Metadata.key(ValidationKeys.REFLECT, String(prop), ValidationKeys.TYPE)
+    );
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  } catch (e: unknown) {
+    meta = undefined;
+  }
+  const custom = meta?.customTypes;
+  if (typeof custom === "undefined" || custom === null) return undefined;
+  const entries = (Array.isArray(custom) ? custom : [custom]).map((t: any) =>
+    typeof t === "function" && !t.name ? t() : t
+  );
+  const candidate = entries.find((t: any) => typeof t !== "undefined");
+  if (typeof candidate === "undefined") return undefined;
+  return resolveColumnType(candidate);
+}
+
+/**
+ * @description Checks whether a property is transient (never persisted)
+ * @summary Resolves the `@transient()` metadata so no physical column is emitted
+ * for the property.
+ * @template M The model type
+ * @param {Constructor<M>} model The decaf model
+ * @param {string} prop The property name
+ * @return {boolean} True when the property is decorated `@transient()`
+ * @function isTransient
+ * @memberOf module:for-drizzle
+ */
+function isTransient<M extends Model>(
+  model: Constructor<M>,
+  prop: string
+): boolean {
+  return !!metaFor(model, DBKeys.TRANSIENT, prop);
 }
 
 /**
@@ -595,6 +712,11 @@ export function buildColumn(
       case "date":
         builder = sqliteInteger(dbName, { mode: "timestamp_ms" });
         break;
+      case "dateonly":
+        // SQLite has no native date type; a date-only value is stored as the
+        // canonical `yyyy-MM-dd` string so the local calendar date round-trips.
+        builder = sqliteText(dbName);
+        break;
       case "string":
       case "object":
       default:
@@ -626,6 +748,11 @@ export function buildColumn(
         break;
       case "date":
         builder = pgTimestamp(dbName);
+        break;
+      case "dateonly":
+        // `mode: "string"` keeps the stored value a plain `yyyy-MM-dd` string so
+        // no UTC conversion shifts the calendar date for negative UTC offsets.
+        builder = pgDate(dbName);
         break;
       case "object":
         builder = pgJsonb(dbName);
@@ -661,6 +788,11 @@ export function buildColumn(
       break;
     case "date":
       builder = mysqlDatetime(dbName);
+      break;
+    case "dateonly":
+      // `mode: "string"` keeps the stored value a plain `yyyy-MM-dd` string,
+      // matching PostgreSQL's date-only handling and avoiding a timezone shift.
+      builder = mysqlDate(dbName, { mode: "string" });
       break;
     case "object":
       builder = mysqlJson(dbName);
@@ -1030,6 +1162,9 @@ export function translateModel<M extends Model>(
   const columns: Record<string, DrizzleColumnDefinition> = {};
 
   for (const prop of props) {
+    // `@transient` properties are never persisted, so no physical column is
+    // emitted regardless of their design type (including `@date`).
+    if (isTransient(model, prop)) continue;
     const relation = relationFor(model, prop);
     // `@oneToMany` is the inverse side of a relation: the foreign key is
     // materialised on the owning `@manyToOne`/`@oneToOne` side, so no physical
@@ -1038,6 +1173,19 @@ export function translateModel<M extends Model>(
     const dbName = Model.columnName(model, prop as any);
     assertValidIdentifier(dbName, "column");
     let type = propertyType(model, prop);
+    // The format-driven date kind (recorded by the Drizzle `@date` override) only
+    // refines a `Date` property. An explicit `@type(...)` still overrides it; a
+    // relation's target type is resolved by `propertyType` and never carries a
+    // recorded date kind, so relation FK typing is untouched.
+    const dateKind = recordedDateKind(model, prop);
+    if (type === "date" && dateKind) {
+      const explicit = explicitColumnType(model, prop);
+      if (explicit) {
+        type = explicit;
+      } else if (dateKind === "date") {
+        type = "dateonly";
+      }
+    }
     // A `@manyToMany` property is not a foreign key on the owner row: core links
     // it through the core-derived junction table and normalises the value to an
     // array of related primary keys before the adapter insert. Persist that id

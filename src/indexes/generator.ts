@@ -26,7 +26,9 @@ function quoteIdentifier(dialect: DrizzleDialect, name: string): string {
 
 /**
  * @description Maps a column type to its SQLite DDL type
- * @summary Numeric/boolean/date types map to `INTEGER`, everything else to `TEXT`.
+ * @summary Numeric, boolean and timestamp (`date`) types map to `INTEGER`; a
+ * date-only (`dateonly`) column maps to `TEXT` because SQLite has no native date
+ * type; everything else maps to `TEXT`.
  * @param {DrizzleColumnType} type The normalised column type
  * @return {string} The SQLite type name
  */
@@ -37,6 +39,9 @@ function sqliteType(type: DrizzleColumnType): string {
     case "boolean":
     case "date":
       return "INTEGER";
+    case "dateonly":
+      // SQLite has no native date type; date-only values are stored as text.
+      return "TEXT";
     case "string":
     case "object":
     default:
@@ -46,9 +51,10 @@ function sqliteType(type: DrizzleColumnType): string {
 
 /**
  * @description Maps a column type to its PostgreSQL DDL type
- * @summary `JSONB` for structured values, `TIMESTAMP` for dates and `VARCHAR`
- * (bounded) or `TEXT` for strings; key-participating unbounded strings narrow to
- * `VARCHAR(255)` so they remain indexable.
+ * @summary `JSONB` for structured values, `TIMESTAMP` for full instants, `DATE`
+ * for date-only columns and `VARCHAR` (bounded) or `TEXT` for strings;
+ * key-participating unbounded strings narrow to `VARCHAR(255)` so they remain
+ * indexable.
  * @param {DrizzleColumnType} type The normalised column type
  * @param {number} [maxLength] Declared `@maxlength` of the property
  * @param {boolean} [bounded] True when the column participates in a key
@@ -68,6 +74,8 @@ function postgresType(
       return "BOOLEAN";
     case "date":
       return "TIMESTAMP";
+    case "dateonly":
+      return "DATE";
     case "object":
       return "JSONB";
     case "string":
@@ -81,9 +89,10 @@ function postgresType(
 
 /**
  * @description Maps a column type to its MySQL DDL type
- * @summary `JSON` for structured values, `DATETIME(3)` for dates and `VARCHAR`
- * (bounded) or `TEXT` for strings; key-participating unbounded strings narrow to
- * `VARCHAR(255)` because `TEXT` cannot be indexed or used as a primary key.
+ * @summary `JSON` for structured values, `DATETIME(3)` for full instants, `DATE`
+ * for date-only columns and `VARCHAR` (bounded) or `TEXT` for strings;
+ * key-participating unbounded strings narrow to `VARCHAR(255)` because `TEXT`
+ * cannot be indexed or used as a primary key.
  * @param {DrizzleColumnType} type The normalised column type
  * @param {number} [maxLength] Declared `@maxlength` of the property
  * @param {boolean} [bounded] True when the column participates in a key
@@ -103,6 +112,8 @@ function mysqlType(
       return "TINYINT(1)";
     case "date":
       return "DATETIME(3)";
+    case "dateonly":
+      return "DATE";
     case "object":
       return "JSON";
     case "string":
