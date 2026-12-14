@@ -32,11 +32,19 @@ import {
   Constructor,
   Decoration,
   DefaultFlavour,
+  Metadata,
   propMetadata,
 } from "@decaf-ts/decoration";
 import { eq, sql } from "drizzle-orm";
 import { RE2 } from "re2-wasm";
-import { DrizzleFlavour, SQL_TIMESTAMP_FORMAT } from "./constants";
+import {
+  DATE_TIME_TOKEN,
+  DrizzleFlavour,
+  DrizzleKeys,
+  SQL_DATE_FORMAT,
+  SQL_TIMESTAMP_FORMAT,
+} from "./constants";
+import type { DrizzleDateKind } from "./constants";
 import { DrizzleConfig, DrizzleContext, DrizzleDatabase, DrizzleQuery } from "./types";
 import { isDuplicateIndexError, parseError } from "./errors";
 import { DrizzleStatement } from "./query/Statement";
@@ -46,6 +54,8 @@ import { DrizzleSequence } from "./sequences/DrizzleSequence";
 import {
   DrizzleColumnType,
   DrizzleSchema,
+  formatDateOnly,
+  parseDateOnly,
   translateModel,
 } from "./schema/translation";
 import { generateDDL } from "./indexes/generator";
@@ -122,25 +132,55 @@ function defaultDateDecorator(): (...args: any[]) => PropertyDecorator {
 }
 
 /**
- * @description Builds a SQL-safe `@date()` decorator factory
- * @summary Wraps decaf's default date decorator but forces
- * {@link SQL_TIMESTAMP_FORMAT}. SQLite and MySQL `DATETIME` columns reject the
- * default `dd-MM-yyyy HH:mm:ss:S` format, which is why the adapter overrides
- * `@date()` (and the `@timestamp`/`@createdAt`/`@updatedAt` decorations that
- * delegate to it) for the Drizzle flavour.
- * @param {string} format The format requested by the model decoration (ignored)
+ * @description Classifies a decaf date format into a SQL date kind
+ * @summary A format carrying a time token (`H`/`h`/`m`/`s`/`S`/`a`/`A`, tested by
+ * {@link DATE_TIME_TOKEN}) selects the timestamp family. A date-only format
+ * (for example `yyyy-MM-dd`) selects the date-only family. A missing format uses
+ * decorator-validation's default `dd-MM-yyyy HH:mm:ss:S`, which carries time
+ * tokens and therefore yields a timestamp.
+ * @param {string} [format] The decaf date format requested on the property
+ * @return {DrizzleDateKind} The chosen SQL date kind
+ * @function dateKindForFormat
+ * @memberOf module:for-drizzle
+ */
+function dateKindForFormat(format?: string): DrizzleDateKind {
+  return format && !DATE_TIME_TOKEN.test(format) ? "date" : "timestamp";
+}
+
+/**
+ * @description Builds a SQL-safe, format-aware `@date()` decorator factory
+ * @summary Wraps decaf's default date decorator but forces a SQL-safe format and
+ * records the date kind implied by the requested format so {@link translateModel}
+ * can emit a deliberate column. Timestamp formats (the default
+ * `dd-MM-yyyy HH:mm:ss:S` and any format with time tokens) are normalised to
+ * {@link SQL_TIMESTAMP_FORMAT}; date-only formats are normalised to
+ * {@link SQL_DATE_FORMAT}. The chosen kind is stored per property under
+ * {@link DrizzleKeys.DATE_KIND} and consumed by the schema translator.
+ * @param {string} format The format requested by the model decoration
  * @param {string} message The validation error message
- * @return {PropertyDecorator} The SQL-safe date property decorator
+ * @return {PropertyDecorator} The SQL-safe, format-aware date property decorator
  * @function sqlSafeDateDec
  * @memberOf module:for-drizzle
  */
 function sqlSafeDateDec(format: string, message: string): PropertyDecorator {
-  void format;
-  return (target: object, propertyKey?: any) =>
-    defaultDateDecorator()(SQL_TIMESTAMP_FORMAT, message)(
+  const kind = dateKindForFormat(format);
+  const parseFormat = kind === "date" ? SQL_DATE_FORMAT : SQL_TIMESTAMP_FORMAT;
+  return (target: object, propertyKey?: any) => {
+    if (typeof propertyKey !== "undefined" && propertyKey !== null) {
+      const ctor =
+        typeof target === "function" ? target : (target as any)?.constructor;
+      if (typeof ctor === "function")
+        Metadata.set(
+          ctor,
+          Metadata.key(DrizzleKeys.DATE_KIND, String(propertyKey)),
+          kind
+        );
+    }
+    return defaultDateDecorator()(parseFormat, message)(
       target,
       propertyKey
     );
+  };
 }
 
 /**
@@ -417,8 +457,10 @@ export class DrizzleAdapter extends Adapter<
    * @description Coerces a raw driver value back to its model type
    * @summary Drizzle is executed through the raw driver, so column modes
    * (`timestamp_ms`, `boolean`) are not applied: SQLite returns numbers and
-   * MySQL returns strings/numbers. Restore `Date` and `boolean` values so the
-   * reverted model satisfies its validation rules.
+   * MySQL returns strings/numbers. Restore `Date`, date-only and `boolean`
+   * values so the reverted model satisfies its validation rules. A `dateonly`
+   * column is parsed from its stored `yyyy-MM-dd` string into a local-midnight
+   * Date; a `date` column keeps the timestamp behaviour.
    * @param {DrizzleColumnType} [type] The declared column type
    * @param {any} value The raw driver value
    * @return {any} The coerced value
@@ -428,6 +470,8 @@ export class DrizzleAdapter extends Adapter<
     switch (type) {
       case "date":
         return value instanceof Date ? value : new Date(value as any);
+      case "dateonly":
+        return value instanceof Date ? value : parseDateOnly(String(value));
       case "boolean":
         if (typeof value === "boolean") return value;
         if (typeof value === "number") return value !== 0;
@@ -450,7 +494,9 @@ export class DrizzleAdapter extends Adapter<
   /**
    * @description Normalises a relation value for storage
    * @summary Replaces model-valued relations with their primary key so the
-   * foreign-key column receives a scalar.
+   * foreign-key column receives a scalar. A `dateonly` column receives the
+   * date's local `yyyy-MM-dd` calendar string, discarding any time component so
+   * the stored value is timezone-independent.
    * @param {DrizzleColumnType} type The column type
    * @param {any} value The value to normalise
    * @return {any} The normalised value
@@ -460,6 +506,8 @@ export class DrizzleAdapter extends Adapter<
       const ctor = value.constructor as Constructor<Model>;
       return (value as any)[Model.pk(ctor)];
     }
+    if (type === "dateonly" && value instanceof Date)
+      return formatDateOnly(value);
     if (
       type === "object" &&
       this.dialect === "sqlite" &&

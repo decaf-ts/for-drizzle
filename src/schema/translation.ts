@@ -7,6 +7,7 @@ import {
   Operations,
 } from "@decaf-ts/db-decorators";
 import {
+  getAndConstructJunctionTable,
   INDEX_SELF,
   IndexMetadata,
   PersistenceKeys,
@@ -18,7 +19,6 @@ import {
   foreignKey as sqliteForeignKey,
   index as sqliteIndex,
   integer as sqliteInteger,
-  primaryKey as sqlitePrimaryKey,
   sqliteTable,
   text as sqliteText,
   uniqueIndex as sqliteUniqueIndex,
@@ -26,13 +26,13 @@ import {
 import {
   bigint as mysqlBigint,
   boolean as mysqlBoolean,
+  date as mysqlDate,
   datetime as mysqlDatetime,
   foreignKey as mysqlForeignKey,
   index as mysqlIndex,
   int as mysqlInt,
   json as mysqlJson,
   mysqlTable,
-  primaryKey as mysqlPrimaryKey,
   text as mysqlText,
   uniqueIndex as mysqlUniqueIndex,
   varchar as mysqlVarchar,
@@ -40,12 +40,12 @@ import {
 import {
   bigint as pgBigint,
   boolean as pgBoolean,
+  date as pgDate,
   foreignKey as pgForeignKey,
   index as pgIndex,
   integer as pgInteger,
   jsonb as pgJsonb,
   pgTable,
-  primaryKey as pgPrimaryKey,
   text as pgText,
   timestamp as pgTimestamp,
   uniqueIndex as pgUniqueIndex,
@@ -56,6 +56,7 @@ import {
   DrizzleKeys,
   DrizzleSeparator,
 } from "../constants";
+import type { DrizzleDateKind } from "../constants";
 import { DrizzleDialect } from "../types";
 
 /**
@@ -69,7 +70,10 @@ export type DrizzleColumnType =
   | "number"
   | "bigint"
   | "boolean"
+  /** A full instant stored as a timestamp column */
   | "date"
+  /** A calendar date only (`yyyy-MM-dd`), with no time component */
+  | "dateonly"
   | "object";
 
 /**
@@ -143,7 +147,47 @@ export interface DrizzleSchema<M extends Model = Model> {
     onDelete: string;
     onUpdate: string;
   }[];
-  joinTables: Record<string, any>;
+  /** relation property -> core-derived junction-table descriptor */
+  joinTables: Record<string, DrizzleJoinTableDefinition>;
+}
+
+/**
+ * @description Describes a many-to-many junction table
+ * @summary Derived from core's {@link getAndConstructJunctionTable} so the
+ * physical table, foreign-key columns and primary key match exactly what core
+ * inserts and queries at runtime. The adapter no longer invents its own
+ * `${table}_${prop}_join` name or `source_id`/`target_id` columns, which never
+ * matched the core-owned junction model.
+ * @interface DrizzleJoinTableDefinition
+ * @memberOf module:for-drizzle
+ */
+export interface DrizzleJoinTableDefinition {
+  /** relation property on the owner model */
+  prop: string;
+  /** physical junction table name (core-derived) */
+  name: string;
+  /** primary-key column of the junction model */
+  id: string;
+  /** core foreign-key column for the owner (source) model */
+  fkA: string;
+  /** core foreign-key column for the related (target) model */
+  fkB: string;
+  /** physical table name of the owner model */
+  sourceTableName: string;
+  /** physical column name of the owner primary key */
+  sourcePkDbName: string;
+  /** normalised type of the owner primary key */
+  sourcePkType: DrizzleColumnType;
+  /** bounded length of the owner primary key (string keys only) */
+  sourcePkMaxLength?: number;
+  /** physical table name of the related model */
+  targetTableName: string;
+  /** physical column name of the related primary key */
+  targetPkDbName: string;
+  /** normalised type of the related primary key */
+  targetPkType: DrizzleColumnType;
+  /** bounded length of the related primary key (string keys only) */
+  targetPkMaxLength?: number;
 }
 
 /**
@@ -211,6 +255,117 @@ export function resolveColumnType(type: any): DrizzleColumnType {
     default:
       return "object";
   }
+}
+
+/**
+ * @description Formats a Date as a local `yyyy-MM-dd` calendar date
+ * @summary Uses the Date's local components so the calendar date is preserved
+ * regardless of the process timezone. This is the value stored for a date-only
+ * column on every dialect (PostgreSQL/MySQL `DATE`, SQLite `TEXT`).
+ * @param {Date} value The date to format
+ * @return {string} The local calendar date as `yyyy-MM-dd`
+ * @function formatDateOnly
+ * @memberOf module:for-drizzle
+ */
+export function formatDateOnly(value: Date): string {
+  const year = value.getFullYear();
+  const month = String(value.getMonth() + 1).padStart(2, "0");
+  const day = String(value.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * @description Parses a stored `yyyy-MM-dd` value into a local Date
+ * @summary Builds the Date from local components (`new Date(y, m-1, d)`) instead
+ * of `new Date(string)`, which the runtime interprets as UTC and would shift the
+ * calendar date for negative UTC offsets. A non-date-only string falls back to the
+ * runtime parser so an unexpected driver value is still surfaced as a Date.
+ * @param {string} value The stored date-only string
+ * @return {Date} A Date at local midnight of the stored calendar date
+ * @function parseDateOnly
+ * @memberOf module:for-drizzle
+ */
+export function parseDateOnly(value: string): Date {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (!match) return new Date(value);
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+}
+
+/**
+ * @description Reads the SQL date kind recorded for an `@date` property
+ * @summary `sqlSafeDateDec` records `"timestamp"` or `"date"` when the model is
+ * decorated; this reads that metadata so {@link translateModel} does not have to
+ * infer the column type from the JS design type alone.
+ * @template M The model type
+ * @param {Constructor<M>} model The decaf model
+ * @param {string} prop The property name
+ * @return {DrizzleDateKind | undefined} The recorded kind, or `undefined` when
+ * the property was not decorated with the Drizzle `@date` override
+ * @function recordedDateKind
+ * @memberOf module:for-drizzle
+ */
+function recordedDateKind<M extends Model>(
+  model: Constructor<M>,
+  prop: string
+): DrizzleDateKind | undefined {
+  const kind = metaFor(model, DrizzleKeys.DATE_KIND, prop);
+  return kind === "date" || kind === "timestamp" ? kind : undefined;
+}
+
+/**
+ * @description Resolves an explicit `@type(...)` accepted type for a property
+ * @summary Reads the raw `validation.<prop>.type` metadata (not `validationFor`,
+ * which injects a synthetic type entry for every decorated property) so only a
+ * user-declared `@type(...)` is treated as an override of the format-driven date
+ * mapping.
+ * @template M The model type
+ * @param {Constructor<M>} model The decaf model
+ * @param {string} prop The property name
+ * @return {DrizzleColumnType | undefined} The normalised explicit type, or
+ * `undefined` when the user did not declare `@type(...)`
+ * @function explicitColumnType
+ * @memberOf module:for-drizzle
+ */
+function explicitColumnType<M extends Model>(
+  model: Constructor<M>,
+  prop: string
+): DrizzleColumnType | undefined {
+  let meta: any;
+  try {
+    meta = Metadata.get(
+      model,
+      Metadata.key(ValidationKeys.REFLECT, String(prop), ValidationKeys.TYPE)
+    );
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  } catch (e: unknown) {
+    meta = undefined;
+  }
+  const custom = meta?.customTypes;
+  if (typeof custom === "undefined" || custom === null) return undefined;
+  const entries = (Array.isArray(custom) ? custom : [custom]).map((t: any) =>
+    typeof t === "function" && !t.name ? t() : t
+  );
+  const candidate = entries.find((t: any) => typeof t !== "undefined");
+  if (typeof candidate === "undefined") return undefined;
+  return resolveColumnType(candidate);
+}
+
+/**
+ * @description Checks whether a property is transient (never persisted)
+ * @summary Resolves the `@transient()` metadata so no physical column is emitted
+ * for the property.
+ * @template M The model type
+ * @param {Constructor<M>} model The decaf model
+ * @param {string} prop The property name
+ * @return {boolean} True when the property is decorated `@transient()`
+ * @function isTransient
+ * @memberOf module:for-drizzle
+ */
+function isTransient<M extends Model>(
+  model: Constructor<M>,
+  prop: string
+): boolean {
+  return !!metaFor(model, DBKeys.TRANSIENT, prop);
 }
 
 /**
@@ -359,6 +514,34 @@ function maxLength<M extends Model>(
   const value =
     (meta as any)[ValidationKeys.MAX_LENGTH] ?? (meta as any).maxlength;
   return typeof value === "number" ? value : undefined;
+}
+
+/**
+ * @description Resolves the bounded length a string foreign-key column must use
+ * @summary A relation column stores the referenced primary key, so its SQL type
+ * must mirror the referenced column type *and length*. MySQL rejects a foreign
+ * key whose column is unbounded `TEXT` while the referenced key is
+ * `VARCHAR(255)`, so a string key without an explicit `@maxlength` falls back to
+ * {@link DrizzleKeys.DEFAULT_STRING_LENGTH} (the same default the key column
+ * itself receives).
+ * @template M The model type
+ * @param {Constructor<M>} target The referenced model
+ * @return {number | undefined} The mirrored length for a string key, or
+ * `undefined` when the referenced key is not a string (or cannot be resolved)
+ */
+function foreignKeyMaxLength<M extends Model>(
+  target: Constructor<M>
+): number | undefined {
+  let targetPk: string;
+  try {
+    targetPk = Model.pk(target) as string;
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  } catch (e: unknown) {
+    return undefined;
+  }
+  if (!targetPk) return undefined;
+  if (propertyType(target, targetPk) !== "string") return undefined;
+  return maxLength(target, targetPk) ?? DrizzleKeys.DEFAULT_STRING_LENGTH;
 }
 
 /**
@@ -529,6 +712,11 @@ export function buildColumn(
       case "date":
         builder = sqliteInteger(dbName, { mode: "timestamp_ms" });
         break;
+      case "dateonly":
+        // SQLite has no native date type; a date-only value is stored as the
+        // canonical `yyyy-MM-dd` string so the local calendar date round-trips.
+        builder = sqliteText(dbName);
+        break;
       case "string":
       case "object":
       default:
@@ -560,6 +748,11 @@ export function buildColumn(
         break;
       case "date":
         builder = pgTimestamp(dbName);
+        break;
+      case "dateonly":
+        // `mode: "string"` keeps the stored value a plain `yyyy-MM-dd` string so
+        // no UTC conversion shifts the calendar date for negative UTC offsets.
+        builder = pgDate(dbName);
         break;
       case "object":
         builder = pgJsonb(dbName);
@@ -595,6 +788,11 @@ export function buildColumn(
       break;
     case "date":
       builder = mysqlDatetime(dbName);
+      break;
+    case "dateonly":
+      // `mode: "string"` keeps the stored value a plain `yyyy-MM-dd` string,
+      // matching PostgreSQL's date-only handling and avoiding a timezone shift.
+      builder = mysqlDate(dbName, { mode: "string" });
       break;
     case "object":
       builder = mysqlJson(dbName);
@@ -754,7 +952,10 @@ function buildIndexes<M extends Model>(
  * @description Resolves the relation constraints of a model
  * @summary For `@oneToOne`/`@manyToOne` relations, emits (or reuses) the foreign-key
  * column and records the constraint descriptor; for `@manyToMany` relations,
- * records the join-table descriptor; `@oneToMany` is inverse-only and yields nothing.
+ * records the junction descriptor derived from core's
+ * `getAndConstructJunctionTable` (table name, `id` primary key and the two
+ * `${table}_fk` columns) rather than inventing an adapter-local join table;
+ * `@oneToMany` is inverse-only and yields nothing.
  * @template M The model type
  * @param {Constructor<M>} model The decaf model
  * @param {DrizzleDialect} dialect The target dialect
@@ -800,7 +1001,12 @@ function buildRelations<M extends Model>(
     const targetPk = Model.pk(targetConstr) as string;
     const targetPkDbName = Model.columnName(targetConstr, targetPk as any);
     assertValidIdentifier(targetPkDbName, "column");
-    const onDelete = meta.cascade?.delete ? "cascade" : "no action";
+    // The FK lives on the owner row. The framework's `Cascade` metadata governs
+    // deleting the related rows itself (`oneToOneOnDelete / `cascadeDelete`),
+    // so the DB-level action is only a safety net. For a nullable FK `SET NULL`
+    // keeps the owner alive and clears the dangling link. A `@required()` FK is
+    // `NOT NULL`, where `SET NULL` is invalid DDL (MySQL errno 1830), so it
+    // cascades: the owner cannot exist without the referenced row.
     const onUpdate = meta.cascade?.update ? "cascade" : "no action";
 
     switch (meta.key) {
@@ -808,9 +1014,10 @@ function buildRelations<M extends Model>(
       case PersistenceKeys.MANY_TO_ONE: {
         if (!columns[prop]) {
           // The FK column is not part of the model properties; generate one.
-          // Mirror the target primary-key type so the FK column matches the
-          // referenced column on MySQL.
+          // Mirror the target primary-key type (and bounded length) so the FK
+          // column matches the referenced column on MySQL.
           const fkType = propertyType(targetConstr, targetPk);
+          const fkMax = foreignKeyMaxLength(targetConstr);
           columns[prop] = {
             prop,
             dbName: prop,
@@ -820,6 +1027,7 @@ function buildRelations<M extends Model>(
               generated: false,
               required: false,
               unique: false,
+              maxLength: fkMax,
             }),
             primaryKey: false,
             generated: false,
@@ -828,9 +1036,15 @@ function buildRelations<M extends Model>(
             indexed: false,
             version: false,
             timestamp: false,
+            maxLength: fkMax,
             relation: { key: meta.key, target: targetConstr },
           };
         }
+        const onDelete = meta.cascade?.delete
+          ? columns[prop].required
+            ? "cascade"
+            : "set null"
+          : "no action";
         foreignKeys.push({
           prop,
           dbName: columns[prop].dbName,
@@ -844,15 +1058,55 @@ function buildRelations<M extends Model>(
         break;
       }
       case PersistenceKeys.MANY_TO_MANY: {
-        const joinName = `${tableName}${DrizzleSeparator}${prop}${DrizzleSeparator}join`;
-        assertValidIdentifier(joinName, "join table");
+        // Core owns the junction contract: `getAndConstructJunctionTable`
+        // derives the table name and the two foreign-key columns, and core then
+        // inserts through a repository for that generated model. Mirror the
+        // exact table/column names here and type the keys from the referenced
+        // primary keys. The previous `${table}_${prop}_join` name with
+        // `source_id`/`target_id` columns never matched the table core writes
+        // to, so creates failed with "no such table".
+        // Pass `undefined` for the related model so core resolves its table name
+        // from `metadata.class`. Handing it the decorated constructor would take
+        // core's class-name branch (`modelB.name`), which is the model class name
+        // (e.g. `MtTag`), not the table name core uses at runtime (`pc_tag`).
+        const { JunctionModel, fkA, fkB } = getAndConstructJunctionTable(
+          model as any,
+          undefined,
+          meta
+        );
+        const junctionName = Model.tableName(
+          JunctionModel as unknown as Constructor
+        ).replace(/^\?\?/, `${DrizzleFlavour}${DrizzleSeparator}`);
+        assertValidIdentifier(junctionName, "join table");
+        const sourcePk = Model.pk(model) as string;
+        const sourcePkColumn = columns[sourcePk];
+        const sourcePkType =
+          sourcePkColumn?.type ?? propertyType(model, sourcePk);
+        const targetPkType = propertyType(targetConstr, targetPk);
         joinTables[prop] = {
-          name: joinName,
+          prop,
+          name: junctionName,
+          id: Model.pk(JunctionModel as unknown as Constructor) as string,
+          fkA,
+          fkB,
           sourceTableName: tableName,
-          sourcePkDbName: columns[Model.pk(model) as string]?.dbName ?? "id",
+          sourcePkDbName:
+            sourcePkColumn?.dbName ?? Model.columnName(model, sourcePk as any),
+          sourcePkType,
+          sourcePkMaxLength:
+            sourcePkType === "string"
+              ? sourcePkColumn?.maxLength ??
+                maxLength(model, sourcePk) ??
+                DrizzleKeys.DEFAULT_STRING_LENGTH
+              : undefined,
           targetTableName,
           targetPkDbName,
-        };
+          targetPkType,
+          targetPkMaxLength:
+            targetPkType === "string"
+              ? foreignKeyMaxLength(targetConstr)
+              : undefined,
+        } satisfies DrizzleJoinTableDefinition;
         break;
       }
       case PersistenceKeys.ONE_TO_MANY:
@@ -870,8 +1124,11 @@ function buildRelations<M extends Model>(
  * @description Translates decaf model decoration metadata into a Drizzle table
  * @summary Reads table/column/identity/unique/version/index/relation metadata
  * from a decaf model and produces the equivalent dialect-specific Drizzle table
- * definition. The generated schema is cached per model and dialect so Drizzle table
- * identity remains stable across calls.
+ * definition. A `@manyToMany` property is materialised as a JSON (`object`)
+ * column so the core-normalised id array round-trips on read, while its physical
+ * junction table is described from core's `getAndConstructJunctionTable`. The
+ * generated schema is cached per model and dialect so Drizzle table identity
+ * remains stable across calls.
  * @template M The model type
  * @param {Constructor<M>} model The decaf model constructor
  * @param {DrizzleDialect} dialect The target SQL dialect
@@ -905,6 +1162,9 @@ export function translateModel<M extends Model>(
   const columns: Record<string, DrizzleColumnDefinition> = {};
 
   for (const prop of props) {
+    // `@transient` properties are never persisted, so no physical column is
+    // emitted regardless of their design type (including `@date`).
+    if (isTransient(model, prop)) continue;
     const relation = relationFor(model, prop);
     // `@oneToMany` is the inverse side of a relation: the foreign key is
     // materialised on the owning `@manyToOne`/`@oneToOne` side, so no physical
@@ -912,7 +1172,27 @@ export function translateModel<M extends Model>(
     if (relation?.key === PersistenceKeys.ONE_TO_MANY) continue;
     const dbName = Model.columnName(model, prop as any);
     assertValidIdentifier(dbName, "column");
-    const type = propertyType(model, prop);
+    let type = propertyType(model, prop);
+    // The format-driven date kind (recorded by the Drizzle `@date` override) only
+    // refines a `Date` property. An explicit `@type(...)` still overrides it; a
+    // relation's target type is resolved by `propertyType` and never carries a
+    // recorded date kind, so relation FK typing is untouched.
+    const dateKind = recordedDateKind(model, prop);
+    if (type === "date" && dateKind) {
+      const explicit = explicitColumnType(model, prop);
+      if (explicit) {
+        type = explicit;
+      } else if (dateKind === "date") {
+        type = "dateonly";
+      }
+    }
+    // A `@manyToMany` property is not a foreign key on the owner row: core links
+    // it through the core-derived junction table and normalises the value to an
+    // array of related primary keys before the adapter insert. Persist that id
+    // list as a JSON column so `read` rebuilds it and `manyToManyOnUpdate` can
+    // diff/remove stale links. Using the referenced-PK scalar type here binds the
+    // whole array against a single placeholder, which fails the driver.
+    if (relation?.key === PersistenceKeys.MANY_TO_MANY) type = "object";
     const primaryKey = prop === pk;
     const indexed = indexedProps.has(prop);
     const generated = isGenerated(model, prop);
@@ -924,7 +1204,16 @@ export function translateModel<M extends Model>(
     const unique = isUnique(model, prop) || primaryKey;
     const version = isVersion(model, prop);
     const timestamp = isTimestamp(model, prop);
-    const max = maxLength(model, prop);
+    let max = maxLength(model, prop);
+    // The FK-owning relation column stores the referenced primary key, so a
+    // string FK must mirror the key's bounded length instead of defaulting to an
+    // unbounded `TEXT` (which MySQL rejects against a `VARCHAR` key).
+    if (
+      relation &&
+      (relation.key === PersistenceKeys.MANY_TO_ONE ||
+        relation.key === PersistenceKeys.ONE_TO_ONE)
+    )
+      max = foreignKeyMaxLength(relation.target) ?? max;
     columns[prop] = {
       prop,
       dbName,
@@ -1048,67 +1337,11 @@ export function translateModel<M extends Model>(
     generatedPk: columns[pk]?.generated ?? false,
     indexDefinitions: indexDefs,
     foreignKeys,
-    joinTables: Object.fromEntries(
-      Object.entries(joinTables).map(([prop, def]) => [
-        prop,
-        buildJoinTable(dialect, def as any),
-      ])
-    ),
+    joinTables,
   };
 
   dialects.set(dialect, schema);
   return schema;
-}
-
-/**
- * @description Builds a Drizzle join table for a many-to-many relation
- * @summary Creates the `(source_id, target_id)` table with a composite primary
- * key and foreign keys to both parent tables, using the dialect-specific builders.
- * @param {DrizzleDialect} dialect The target dialect
- * @param {object} def The join-table descriptor
- * @return {any} The Drizzle join table
- */
-function buildJoinTable(
-  dialect: DrizzleDialect,
-  def: {
-    name: string;
-    sourceTableName: string;
-    sourcePkDbName: string;
-    targetTableName: string;
-    targetPkDbName: string;
-  }
-): any {
-  const columnBuilder: any =
-    dialect === "sqlite" ? sqliteInteger : dialect === "mysql" ? mysqlInt : pgInteger;
-  const tableFn: any =
-    dialect === "sqlite" ? sqliteTable : dialect === "mysql" ? mysqlTable : pgTable;
-  const pkFn: any =
-    dialect === "sqlite"
-      ? sqlitePrimaryKey
-      : dialect === "mysql"
-        ? mysqlPrimaryKey
-        : pgPrimaryKey;
-  const fkFn: any =
-    dialect === "sqlite"
-      ? sqliteForeignKey
-      : dialect === "mysql"
-        ? mysqlForeignKey
-        : pgForeignKey;
-  const table = tableFn(def.name, {
-    sourceId: columnBuilder("source_id").notNull(),
-    targetId: columnBuilder("target_id").notNull(),
-  }, (self: any) => [
-    pkFn({ columns: [self.sourceId, self.targetId] }),
-    fkFn({
-      columns: [self.sourceId],
-      foreignColumns: [self.sourcePkDbName],
-    }),
-    fkFn({
-      columns: [self.targetId],
-      foreignColumns: [self.targetPkDbName],
-    }),
-  ]);
-  return table;
 }
 
 /**
