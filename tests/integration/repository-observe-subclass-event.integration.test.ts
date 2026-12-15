@@ -2,6 +2,7 @@ import { BaseModel, pk, Repository, table } from "@decaf-ts/core";
 import type { Observer } from "@decaf-ts/core";
 import { uses } from "@decaf-ts/decoration";
 import { Model, model, ModelArg, required } from "@decaf-ts/decorator-validation";
+import { OperationKeys } from "@decaf-ts/db-decorators";
 import { DrizzleAdapter, DrizzleFlavour } from "../../src";
 import { createSqliteAdapter } from "../helpers/drizzleSetup";
 import type { DrizzleTestHandle } from "../helpers/drizzleSetup";
@@ -94,5 +95,40 @@ describe("Repository.observe subclass events", () => {
       baseUnobserve();
       subclassUnobserve();
     }
+  });
+
+  it("notifies the observer when a remote event identifies the model by name", async () => {
+    const subclassRefresh = jest.fn().mockResolvedValue(undefined);
+    const subclassObserver: Observer = { refresh: subclassRefresh };
+    const unobserve = subclassRepo.observe(subclassObserver);
+
+    try {
+      const ctx = await handle.adapter.context(OperationKeys.CREATE, {}, Token);
+      await handle.adapter.updateObservers(
+        Token.name,
+        OperationKeys.CREATE,
+        1,
+        ctx
+      );
+      await waitFor(() => subclassRefresh.mock.calls.length > 0);
+
+      expect(subclassRefresh).toHaveBeenCalled();
+      expect(subclassRefresh.mock.calls[0][1]).toBe(OperationKeys.CREATE);
+    } finally {
+      unobserve();
+    }
+  });
+
+  it("matches event filters by table name and by model name", async () => {
+    const ctx = await handle.adapter.context(OperationKeys.CREATE, {}, Token);
+    const filter = subclassRepo.filters.onlyOnCreate;
+
+    expect(
+      filter("tst_observer_subclass_token", OperationKeys.CREATE, 1, ctx)
+    ).toBe(true);
+    expect(filter(Token.name, OperationKeys.CREATE, 1, ctx)).toBe(true);
+    expect(filter(Token, OperationKeys.CREATE, 1, ctx)).toBe(true);
+    expect(filter("unrelated", OperationKeys.CREATE, 1, ctx)).toBe(false);
+    expect(filter(Token.name, OperationKeys.UPDATE, 1, ctx)).toBe(false);
   });
 });
